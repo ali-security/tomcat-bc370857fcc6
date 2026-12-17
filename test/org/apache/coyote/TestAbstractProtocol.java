@@ -64,6 +64,13 @@ import org.apache.tomcat.util.net.SocketWrapperBase;
  * parse an unrelated request into the same array. The pending copy then hands
  * that other request's bytes to this connection - which is exactly the request
  * mix-up reported as CVE-2021-25122.
+ * <p>
+ * They also target CVE-2020-13934. When a client opens a direct HTTP/2
+ * connection (h2c with prior knowledge) the HTTP/1.1 processor that detected
+ * the HTTP/2 connection preface is no longer required. It has to be released
+ * back into the pool of recycled processors - both when the connection is
+ * handed over to h2c and when h2c is not available and the connection is
+ * closed - otherwise every such connection leaks an HTTP/1.1 processor.
  */
 public class TestAbstractProtocol {
 
@@ -89,6 +96,74 @@ public class TestAbstractProtocol {
      * buffer's current position, which is past the request that was just read.
      */
     private static final int LEFTOVER_OFFSET = 8;
+
+
+    /**
+     * Direct HTTP/2 connection ({@code upgradeToken == null}): the leftover
+     * input must be copied out of the HTTP/1.1 processor before that processor
+     * is released into the shared pool.
+     */
+    @Test
+    public void testLeftoverInputNotMixedUpOnDirectHttp2Upgrade() throws Exception {
+        doTestLeftoverInputNotMixedUp(false);
+    }
+
+
+    /**
+     * Direct HTTP/2 connection with h2c available (CVE-2020-13934): the
+     * HTTP/1.1 processor must be released (recycled) when the connection is
+     * handed over to the h2c processor.
+     */
+    @Test
+    public void testHttp11ProcessorReleasedOnDirectHttp2Upgrade() throws Exception {
+        doTestHttp11ProcessorReleasedOnDirectHttp2(true, SocketState.UPGRADED);
+    }
+
+
+    /**
+     * Direct HTTP/2 connection with h2c not available (CVE-2020-13934): the
+     * connection is closed and the HTTP/1.1 processor must still be released
+     * (recycled).
+     */
+    @Test
+    public void testHttp11ProcessorReleasedOnDirectHttp2WithoutH2c() throws Exception {
+        doTestHttp11ProcessorReleasedOnDirectHttp2(false, SocketState.CLOSED);
+    }
+
+
+    private void doTestHttp11ProcessorReleasedOnDirectHttp2(boolean h2cAvailable,
+            SocketState expectedState) throws Exception {
+        TesterProtocol protocol = new TesterProtocol(false, h2cAvailable);
+        AbstractProtocol.ConnectionHandler<NioChannel> handler =
+                new AbstractProtocol.ConnectionHandler<>(protocol);
+
+        // The connection that sends the HTTP/2 connection preface
+        TesterSocketWrapper wrapper = new TesterSocketWrapper(protocol.getTesterEndpoint());
+        // The next, unrelated connection
+        TesterSocketWrapper nextWrapper = new TesterSocketWrapper(protocol.getTesterEndpoint());
+
+        TesterHttp11Processor http11Processor = new TesterHttp11Processor(false);
+        wrapper.setCurrentProcessor(http11Processor);
+
+        SocketState state = handler.process(wrapper, SocketEvent.OPEN_READ);
+
+        Assert.assertEquals(expectedState, state);
+        Assert.assertEquals("The HTTP/1.1 processor was not released (recycled) after a" +
+                " direct HTTP/2 connection (CVE-2020-13934)",
+                1, http11Processor.getRecycleCount());
+        Assert.assertNotSame("The HTTP/1.1 processor is still associated with the" +
+                " connection", http11Processor, wrapper.getCurrentProcessor());
+
+        // The next connection must be served by the released HTTP/1.1 processor
+        // from the pool of recycled processors.
+        // TesterProtocol.createProcessor() fails if a new processor is required.
+        handler.process(nextWrapper, SocketEvent.OPEN_READ);
+
+        Assert.assertSame("The HTTP/1.1 processor was not returned to the pool of" +
+                " recycled processors after a direct HTTP/2 connection" +
+                " (CVE-2020-13934)",
+                nextWrapper, http11Processor.getLastWrapper());
+    }
 
 
     /**
@@ -177,6 +252,7 @@ public class TestAbstractProtocol {
                 new byte[LEFTOVER_OFFSET + PIPELINED_BY_THIS_CLIENT.length];
         private boolean upgradeRequested = true;
         private SocketWrapperBase<?> lastWrapper = null;
+        private int recycleCount = 0;
 
         TesterHttp11Processor(boolean useUpgradeToken) {
             this.useUpgradeToken = useUpgradeToken;
@@ -198,6 +274,13 @@ public class TestAbstractProtocol {
          */
         SocketWrapperBase<?> getLastWrapper() {
             return lastWrapper;
+        }
+
+        /**
+         * @return the number of times this processor has been recycled
+         */
+        int getRecycleCount() {
+            return recycleCount;
         }
 
         byte[] getLeftoverRegion() {
@@ -236,6 +319,7 @@ public class TestAbstractProtocol {
         @Override
         public void recycle() {
             // As per Http11Processor, recycling does not clear the input buffer.
+            recycleCount++;
         }
 
         @Override
@@ -381,18 +465,25 @@ public class TestAbstractProtocol {
         private static final Log log = LogFactory.getLog(TesterProtocol.class);
 
         private final boolean useUpgradeToken;
+        private final boolean h2cAvailable;
         private final NioEndpoint testerEndpoint;
         private AbstractProtocol.ConnectionHandler<NioChannel> handler;
         private SocketWrapperBase<NioChannel> otherWrapper;
         private boolean concurrentConnectionServed = false;
 
         TesterProtocol(boolean useUpgradeToken) {
-            this(useUpgradeToken, new NioEndpoint());
+            this(useUpgradeToken, true);
         }
 
-        private TesterProtocol(boolean useUpgradeToken, NioEndpoint endpoint) {
+        TesterProtocol(boolean useUpgradeToken, boolean h2cAvailable) {
+            this(useUpgradeToken, h2cAvailable, new NioEndpoint());
+        }
+
+        private TesterProtocol(boolean useUpgradeToken, boolean h2cAvailable,
+                NioEndpoint endpoint) {
             super(endpoint);
             this.useUpgradeToken = useUpgradeToken;
+            this.h2cAvailable = h2cAvailable;
             this.testerEndpoint = endpoint;
         }
 
@@ -421,7 +512,7 @@ public class TestAbstractProtocol {
 
         @Override
         protected UpgradeProtocol getUpgradeProtocol(String name) {
-            if (useUpgradeToken || !"h2c".equals(name)) {
+            if (useUpgradeToken || !h2cAvailable || !"h2c".equals(name)) {
                 return null;
             }
             return new TesterUpgradeProtocol();
